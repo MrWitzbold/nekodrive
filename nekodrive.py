@@ -3,6 +3,10 @@
 
 Requires Flask. See the startup instructions printed when Flask is missing.
 The storage directory defaults to ~/NekoDrive.
+
+Deleting something in the web UI never erases it outright: the item (or the
+whole folder tree) is first copied into ~/deleted_neko on the host, and only
+then removed from the vault.
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ APP_NAME = "NekoDrive 98"
 APP_DIR = Path.home() / ".config" / "nekodrive"
 AUTH_FILE = APP_DIR / "auth.json"
 SECRET_FILE = APP_DIR / "secret.key"
+DELETED_DIR = Path.home() / "deleted_neko"
 
 BASE_CSS = r"""
 :root{color-scheme:dark;--bg:#080b19;--panel:#11172b;--panel2:#151d35;--line:#303b61;--cyan:#7beeff;--pink:#ff79c6;--violet:#a78bfa;--muted:#929dbd;--text:#e8edff;--green:#8dffbd;--yellow:#ffdf8c;--danger:#ff7892}
@@ -85,13 +90,13 @@ BASE_TEMPLATE = r'''<!doctype html>
 {{ body|safe }}<footer class="footer">NEKODRIVE 98 // LOCAL FIRST // NO THIRD-PARTY CLOUD // MADE OF PIXELS & CAFFEINE</footer></div></body></html>'''
 
 INDEX_BODY = r'''
-<div class="layout"><aside class="panel side"><p class="section-label">NAVIGATION // 01</p><nav class="side-nav"><a class="active" href="{{ url_for('index') }}">▣ &nbsp; My Drive</a><a href="{{ url_for('index', path='') }}">⌂ &nbsp; Root directory</a></nav><p class="section-label">LOCAL VAULT // 02</p><div class="side-stat">STORAGE FOLDER<strong>{{ storage_display }}</strong></div><div class="side-stat">DISK SPACE AVAILABLE<strong>{{ free_space }}</strong></div><div class="side-stat">CURRENT DIRECTORY<strong>{{ current_display }}</strong></div><div class="side-note">[ STATUS: ALL SYSTEMS NOMINAL ]<br>[ ACCESS: PRIVATE LAN ]<br>[ ENCRYPTION: PASSWORD GATE ]</div></aside>
+<div class="layout"><aside class="panel side"><p class="section-label">NAVIGATION // 01</p><nav class="side-nav"><a class="active" href="{{ url_for('index') }}">▣ &nbsp; My Drive</a><a href="{{ url_for('index', path='') }}">⌂ &nbsp; Root directory</a></nav><p class="section-label">LOCAL VAULT // 02</p><div class="side-stat">STORAGE FOLDER<strong>{{ storage_display }}</strong></div><div class="side-stat">RECYCLE BIN<strong>{{ deleted_display }}</strong></div><div class="side-stat">DISK SPACE AVAILABLE<strong>{{ free_space }}</strong></div><div class="side-stat">CURRENT DIRECTORY<strong>{{ current_display }}</strong></div><div class="side-note">[ STATUS: ALL SYSTEMS NOMINAL ]<br>[ ACCESS: PRIVATE LAN ]<br>[ ENCRYPTION: PASSWORD GATE ]<br>[ DELETES: BACKED UP FIRST ]</div></aside>
 <main class="panel content"><div class="toolbar"><div><div class="section-label" style="margin-bottom:5px">FILE EXPLORER // 03</div><div class="crumbs"><a href="{{ url_for('index') }}">⌂ ROOT</a>{% for crumb in crumbs %}<span>/</span><a href="{{ url_for('index', path=crumb['rel']) }}">{{ crumb['name'] }}</a>{% endfor %}</div></div><div class="actions"><button class="pink" type="button" onclick="document.getElementById('folderName').focus()">＋ NEW FOLDER</button></div></div>
 <form class="uploadbox" id="uploadForm" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ current_path }}"><div class="uploadtop"><span class="uploadtitle">⇧ INCOMING TRANSMISSION</span><span class="uploadhint">Destination: /{{ current_display }}</span></div><div class="filepick"><input type="file" name="files" id="fileInput" multiple required><button type="submit" id="uploadButton">UPLOAD FILES</button></div><div class="progress" id="progress"><div id="progressBar"></div></div><div class="status" id="uploadStatus">Select one or more files to send them to this folder.</div></form>
 <div style="padding:0 14px 12px"><form method="post" action="{{ url_for('mkdir') }}" style="display:flex;gap:8px;align-items:center;max-width:520px"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ current_path }}"><input id="folderName" type="text" name="folder" placeholder="new-folder-name" maxlength="80" required aria-label="New folder name"><button class="pink" type="submit">CREATE</button></form></div>
 <div class="tablewrap"><table class="filetable"><thead><tr><th>NAME</th><th>SIZE</th><th>MODIFIED</th><th style="text-align:right">ACTIONS</th></tr></thead><tbody>
 {% if parent_path is not none %}<tr><td colspan="4"><a href="{{ url_for('index', path=parent_path) }}">↰ &nbsp; .. (parent directory)</a></td></tr>{% endif %}
-{% for item in items %}<tr><td><div class="filecell"><div class="fileicon">{{ '📁' if item.is_dir else '▤' }}</div><div><div class="filename">{% if item.is_dir %}<a href="{{ url_for('index', path=item.rel) }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</div><div class="subname">{{ 'DIRECTORY' if item.is_dir else 'FILE' }}</div></div></div></td><td class="muted">{{ item.size }}</td><td class="muted">{{ item.modified }}</td><td><div class="rowactions">{% if not item.is_dir %}<a class="button mini" href="{{ url_for('download', path=item.rel) }}">↓ GET</a>{% endif %}<form method="post" action="{{ url_for('delete') }}" onsubmit="return confirm('Delete this item{% if item.is_dir %} and everything inside it{% endif %}?')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ item.rel }}"><button class="danger mini" type="submit">× DEL</button></form></div></td></tr>{% endfor %}
+{% for item in items %}<tr><td><div class="filecell"><div class="fileicon">{{ '📁' if item.is_dir else '▤' }}</div><div><div class="filename">{% if item.is_dir %}<a href="{{ url_for('index', path=item.rel) }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</div><div class="subname">{{ 'DIRECTORY' if item.is_dir else 'FILE' }}</div></div></div></td><td class="muted">{{ item.size }}</td><td class="muted">{{ item.modified }}</td><td><div class="rowactions">{% if not item.is_dir %}<a class="button mini" href="{{ url_for('download', path=item.rel) }}">↓ GET</a>{% endif %}<form method="post" action="{{ url_for('delete') }}" onsubmit="return confirm('Move this {% if item.is_dir %}folder, including everything inside it,{% else %}file{% endif %} to deleted_neko?')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ item.rel }}"><button class="danger mini" type="submit">× DEL</button></form></div></td></tr>{% endfor %}
 {% if not items %}<tr><td colspan="4"><div class="empty"><div class="big">✧</div>This directory is empty.<br><span class="subname">UPLOAD SOMETHING OR CREATE A NEW FOLDER TO BEGIN.</span></div></td></tr>{% endif %}
 </tbody></table></div></main></div>
 <script>
@@ -240,7 +245,31 @@ def nonconflicting_path(folder: Path, name: str) -> Path:
         counter += 1
 
 
-def make_app(root: Path, secret_key: str, stored_password: str, shown_ip: str) -> Flask:
+def copy_to_recycle(target: Path, recycle_dir: Path) -> Path:
+    """Copy a file or folder into the recycle folder, never overwriting anything.
+
+    Returns the path of the copy. Raises OSError/ValueError on failure; the
+    caller must only remove the original after this returns successfully.
+    """
+    recycle_dir.mkdir(parents=True, exist_ok=True)
+    dest = nonconflicting_path(recycle_dir, target.name)
+    resolved_target = target.resolve()
+    # Refuse to copy a directory into itself (happens if the vault overlaps
+    # the recycle folder and someone deletes deleted_neko itself).
+    if resolved_target == dest.resolve() or resolved_target in dest.resolve().parents:
+        raise ValueError("That item contains the deleted_neko folder; refusing to copy it into itself.")
+    if target.is_dir():
+        try:
+            shutil.copytree(target, dest, symlinks=True, copy_function=shutil.copy2)
+        except OSError:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+    else:
+        shutil.copy2(target, dest)
+    return dest
+
+
+def make_app(root: Path, secret_key: str, stored_password: str, shown_ip: str, deleted_dir: Path) -> Flask:
     app = Flask(__name__)
     app.secret_key = secret_key
     app.config.update(
@@ -358,6 +387,7 @@ def make_app(root: Path, secret_key: str, stored_password: str, shown_ip: str) -
                 current_display=rel or "ROOT /",
                 parent_path=parent_path,
                 storage_display=str(root),
+                deleted_display=str(deleted_dir),
                 free_space=human_size(usage.free),
             )
         except ValueError as exc:
@@ -425,22 +455,37 @@ def make_app(root: Path, secret_key: str, stored_password: str, shown_ip: str) -
         require_csrf()
         try:
             rel = clean_relpath(request.form.get("path", ""))
+        except ValueError as exc:
+            flash(str(exc))
+            return redirect(url_for("index"))
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        try:
             if not rel:
                 abort(400, "The storage root cannot be deleted.")
             target = safe_path(root, rel)
             if not target.exists():
                 flash("That item no longer exists.")
-            elif target.is_dir():
-                shutil.rmtree(target)
-                flash(f"Folder deleted: {target.name}")
-            elif target.is_file():
-                target.unlink()
-                flash(f"File deleted: {target.name}")
-            else:
+            elif not (target.is_file() or target.is_dir()):
                 flash("That item cannot be deleted.")
+            else:
+                was_dir = target.is_dir()
+                try:
+                    recycled = copy_to_recycle(target, deleted_dir)
+                except (OSError, ValueError) as exc:
+                    flash(f"Could not back the item up to deleted_neko, so nothing was removed. ({exc})")
+                else:
+                    try:
+                        if was_dir:
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink()
+                    except OSError as exc:
+                        flash(f"A backup was saved as deleted_neko/{recycled.name}, but the original could not be removed. ({exc})")
+                    else:
+                        kind = "Folder" if was_dir else "File"
+                        flash(f"{kind} moved to deleted_neko: {recycled.name}")
         except ValueError as exc:
             flash(str(exc))
-        parent = request.form.get("path", "").rsplit("/", 1)[0]
         return redirect(url_for("index", path=parent))
 
     @app.errorhandler(413)
@@ -459,16 +504,22 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(args.storage).expanduser().resolve()
+    deleted_dir = DELETED_DIR.expanduser()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     secret, stored_password = create_or_load_auth(reset=args.reset_password)
     ip = local_ip()
-    app = make_app(root, secret, stored_password, ip)
+    try:
+        deleted_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Warning: could not create the recycle folder {deleted_dir}: {exc}")
+    app = make_app(root, secret, stored_password, ip, deleted_dir)
 
     print("\n" + "=" * 60)
     print("  NEKODRIVE 98 // PRIVATE LAN FILE VAULT")
     print("=" * 60)
     print(f"  Storage:  {root}")
+    print(f"  Recycle:  {deleted_dir} (deleted items are copied here first)")
     print(f"  Open on this laptop: http://127.0.0.1:{args.port}")
     if ip != "127.0.0.1":
         print(f"  Open on your network: http://{ip}:{args.port}")
@@ -478,6 +529,7 @@ def main() -> None:
     print("  Stop server: Ctrl+C")
     print("=" * 60 + "\n")
     print("Security note: keep this on your trusted LAN; do not port-forward it to the internet.")
+    print("Deleting an item copies it to the recycle folder; it is not securely erased from disk.")
     app.run(host=args.host, port=args.port, debug=False, threaded=True)
 
 
