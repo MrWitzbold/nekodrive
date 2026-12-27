@@ -58,6 +58,9 @@ AUTH_FILE = APP_DIR / "auth.json"
 SECRET_FILE = APP_DIR / "secret.key"
 DELETED_DIR = Path.home() / "deleted_neko"
 
+UPLOADS_DIR = APP_DIR / "uploads"
+CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB per chunk
+
 BASE_CSS = r"""
 :root{color-scheme:dark;--bg:#080b19;--panel:#11172b;--panel2:#151d35;--line:#303b61;--cyan:#7beeff;--pink:#ff79c6;--violet:#a78bfa;--muted:#929dbd;--text:#e8edff;--green:#8dffbd;--yellow:#ffdf8c;--danger:#ff7892}
 *{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;color:var(--text);font:14px/1.5 "Trebuchet MS",Verdana,sans-serif;background:radial-gradient(ellipse at 15% 0%,#17234b 0,transparent 42%),radial-gradient(ellipse at 90% 20%,#29153d 0,transparent 38%),var(--bg);min-height:100vh}
@@ -92,7 +95,7 @@ BASE_TEMPLATE = r'''<!doctype html>
 INDEX_BODY = r'''
 <div class="layout"><aside class="panel side"><p class="section-label">NAVIGATION // 01</p><nav class="side-nav"><a class="active" href="{{ url_for('index') }}">▣ &nbsp; My Drive</a><a href="{{ url_for('index', path='') }}">⌂ &nbsp; Root directory</a></nav><p class="section-label">LOCAL VAULT // 02</p><div class="side-stat">STORAGE FOLDER<strong>{{ storage_display }}</strong></div><div class="side-stat">RECYCLE BIN<strong>{{ deleted_display }}</strong></div><div class="side-stat">DISK SPACE AVAILABLE<strong>{{ free_space }}</strong></div><div class="side-stat">CURRENT DIRECTORY<strong>{{ current_display }}</strong></div><div class="side-note">[ STATUS: ALL SYSTEMS NOMINAL ]<br>[ ACCESS: PRIVATE LAN ]<br>[ ENCRYPTION: PASSWORD GATE ]<br>[ DELETES: BACKED UP FIRST ]</div></aside>
 <main class="panel content"><div class="toolbar"><div><div class="section-label" style="margin-bottom:5px">FILE EXPLORER // 03</div><div class="crumbs"><a href="{{ url_for('index') }}">⌂ ROOT</a>{% for crumb in crumbs %}<span>/</span><a href="{{ url_for('index', path=crumb['rel']) }}">{{ crumb['name'] }}</a>{% endfor %}</div></div><div class="actions"><button class="pink" type="button" onclick="document.getElementById('folderName').focus()">＋ NEW FOLDER</button></div></div>
-<form class="uploadbox" id="uploadForm" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ current_path }}"><div class="uploadtop"><span class="uploadtitle">⇧ INCOMING TRANSMISSION</span><span class="uploadhint">Destination: /{{ current_display }}</span></div><div class="filepick"><input type="file" name="files" id="fileInput" multiple required><button type="submit" id="uploadButton">UPLOAD FILES</button></div><div class="progress" id="progress"><div id="progressBar"></div></div><div class="status" id="uploadStatus">Select one or more files to send them to this folder.</div></form>
+<form class="uploadbox" id="uploadForm" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ current_path }}"><div class="uploadtop"><span class="uploadtitle">⇧ INCOMING TRANSMISSION</span><span class="uploadhint">Destination: /{{ current_display }}</span></div><div class="filepick"><input type="file" name="files" id="fileInput" multiple required><button type="submit" id="uploadButton">UPLOAD FILES</button></div><div class="progress" id="progress"><div id="progressBar"></div></div><div class="status" id="uploadStatus">Select one or more files to send them to this folder.</div></form>
 <div style="padding:0 14px 12px"><form method="post" action="{{ url_for('mkdir') }}" style="display:flex;gap:8px;align-items:center;max-width:520px"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ current_path }}"><input id="folderName" type="text" name="folder" placeholder="new-folder-name" maxlength="80" required aria-label="New folder name"><button class="pink" type="submit">CREATE</button></form></div>
 <div class="tablewrap"><table class="filetable"><thead><tr><th>NAME</th><th>SIZE</th><th>MODIFIED</th><th style="text-align:right">ACTIONS</th></tr></thead><tbody>
 {% if parent_path is not none %}<tr><td colspan="4"><a href="{{ url_for('index', path=parent_path) }}">↰ &nbsp; .. (parent directory)</a></td></tr>{% endif %}
@@ -100,8 +103,151 @@ INDEX_BODY = r'''
 {% if not items %}<tr><td colspan="4"><div class="empty"><div class="big">✧</div>This directory is empty.<br><span class="subname">UPLOAD SOMETHING OR CREATE A NEW FOLDER TO BEGIN.</span></div></td></tr>{% endif %}
 </tbody></table></div></main></div>
 <script>
-const form=document.getElementById('uploadForm');
-form.addEventListener('submit',e=>{e.preventDefault();const input=document.getElementById('fileInput');if(!input.files.length)return;const xhr=new XMLHttpRequest();const bar=document.getElementById('progressBar');const progress=document.getElementById('progress');const status=document.getElementById('uploadStatus');const button=document.getElementById('uploadButton');progress.style.display='block';button.disabled=true;status.textContent='Connecting to the vault...';xhr.open('POST',form.action);xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round(ev.loaded/ev.total*100);bar.style.width=p+'%';status.textContent='Uploading... '+p+'%';}};xhr.onload=()=>{button.disabled=false;let data={};try{data=JSON.parse(xhr.responseText)}catch(e){}if(xhr.status>=200&&xhr.status<300&&data.ok){bar.style.width='100%';status.textContent=data.message||'Upload complete.';setTimeout(()=>location.reload(),650)}else{status.textContent=data.error||'Upload failed. Check the connection and try again.';}};xhr.onerror=()=>{button.disabled=false;status.textContent='Network error. The connection was interrupted.'};xhr.send(new FormData(form));});
+const CHUNK_SIZE = 8 * 1024 * 1024;
+const MAX_RETRIES = 6;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function uploadChunkXHR(fd, onChunkProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/upload/chunk');
+        xhr.timeout = 600000; // 10 minutes per chunk
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && onChunkProgress) onChunkProgress(e.loaded, e.total);
+        };
+        xhr.onload = () => {
+            let data = {};
+            try { data = JSON.parse(xhr.responseText); }
+            catch {
+                reject(new Error(xhr.status === 200
+                    ? 'Session may have expired — reload and try again.'
+                    : 'HTTP ' + xhr.status));
+                return;
+            }
+            if (xhr.status >= 200 && xhr.status < 300 && data.ok) resolve(data);
+            else reject(new Error(data.error || ('HTTP ' + xhr.status)));
+        };
+        xhr.onerror = () => reject(new Error('Network error'));
+        xhr.ontimeout = () => reject(new Error('Chunk timed out'));
+        xhr.send(fd);
+    });
+}
+
+async function postJson(url, fd) {
+    let attempt = 0;
+    while (true) {
+        attempt++;
+        try {
+            const r = await fetch(url, { method: 'POST', body: fd });
+            const text = await r.text();
+            let data = {};
+            try { data = JSON.parse(text); }
+            catch { throw Object.assign(new Error('Unexpected response — you may have been logged out.'), { noRetry: true }); }
+            if (r.ok && data.ok) return data;
+            const err = new Error(data.error || ('HTTP ' + r.status));
+            if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
+                err.noRetry = true;
+            }
+            throw err;
+        } catch (e) {
+            if (e.noRetry || attempt >= MAX_RETRIES) throw e;
+            await sleep(Math.min(2000 * attempt, 15000));
+        }
+    }
+}
+
+async function uploadOneFile(file, path, csrf, onProgress) {
+    const initFd = new FormData();
+    initFd.append('csrf', csrf);
+    initFd.append('path', path);
+    initFd.append('filename', file.name);
+    initFd.append('size', String(file.size));
+    const init = await postJson('/upload/init', initFd);
+    const { upload_id, received, total_chunks, chunk_size } = init;
+    const have = new Set(received);
+
+    const chunkLen = (i) => Math.min((i + 1) * chunk_size, file.size) - i * chunk_size;
+    let uploadedBytes = 0;
+    for (const i of have) uploadedBytes += chunkLen(i);
+    onProgress(uploadedBytes, have.size ? 'resuming' : 'starting');
+
+    for (let i = 0; i < total_chunks; i++) {
+        if (have.has(i)) continue;
+        const start = i * chunk_size;
+        const end = Math.min(start + chunk_size, file.size);
+        const blob = file.slice(start, end);
+        const baseBytes = uploadedBytes;
+        let attempt = 0;
+        while (true) {
+            attempt++;
+            try {
+                const fd = new FormData();
+                fd.append('csrf', csrf);
+                fd.append('upload_id', upload_id);
+                fd.append('index', String(i));
+                fd.append('chunk', blob, 'chunk');
+                await uploadChunkXHR(fd, (loaded) => {
+                    onProgress(baseBytes + loaded, 'chunk ' + (i + 1) + '/' + total_chunks);
+                });
+                break;
+            } catch (e) {
+                if (attempt >= MAX_RETRIES) {
+                    throw new Error('Chunk ' + (i + 1) + '/' + total_chunks + ' failed: ' + e.message);
+                }
+                await sleep(Math.min(2000 * attempt, 15000));
+            }
+        }
+        uploadedBytes += (end - start);
+        onProgress(uploadedBytes, 'chunk ' + (i + 1) + '/' + total_chunks);
+    }
+
+    const completeFd = new FormData();
+    completeFd.append('csrf', csrf);
+    completeFd.append('upload_id', upload_id);
+    const done = await postJson('/upload/complete', completeFd);
+    onProgress(file.size, 'done');
+    return done;
+}
+
+const uploadForm = document.getElementById('uploadForm');
+uploadForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('fileInput');
+    if (!input.files.length) return;
+    const files = Array.from(input.files);
+    const button = document.getElementById('uploadButton');
+    const status = document.getElementById('uploadStatus');
+    const bar = document.getElementById('progressBar');
+    const progress = document.getElementById('progress');
+
+    button.disabled = true;
+    progress.style.display = 'block';
+    bar.style.width = '0%';
+
+    const csrf = uploadForm.querySelector('input[name=csrf]').value;
+    const path = uploadForm.querySelector('input[name=path]').value;
+    const totalBytes = files.reduce((a, f) => a + f.size, 0) || 1;
+    const bytesBefore = (idx) => files.slice(0, idx).reduce((a, f) => a + f.size, 0);
+
+    try {
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            status.textContent = file.name + ' (' + (i + 1) + '/' + files.length + ') — preparing...';
+            const before = bytesBefore(i);
+            await uploadOneFile(file, path, csrf, (fileBytes, phase) => {
+                const overall = (before + fileBytes) / totalBytes;
+                bar.style.width = Math.round(overall * 100) + '%';
+                status.textContent = file.name + ' — ' + phase + ' — ' + Math.round(overall * 100) + '%';
+            });
+        }
+        status.textContent = 'Upload complete (' + files.length + ' file(s)).';
+        setTimeout(() => location.reload(), 700);
+    } catch (err) {
+        status.textContent = 'Upload failed: ' + err.message +
+            ' — click UPLOAD FILES again with the same file selected to resume.';
+        button.disabled = false;
+    }
+});
 </script>'''
 
 LOGIN_BODY = r'''
@@ -243,6 +389,25 @@ def nonconflicting_path(folder: Path, name: str) -> Path:
         if not candidate.exists():
             return candidate
         counter += 1
+
+
+def upload_id_for(rel_path: str, filename: str, size: int) -> str:
+    """Deterministic id so a re-selected file resumes from existing chunks."""
+    key = f"{rel_path}\x00{filename}\x00{size}".encode("utf-8")
+    return hashlib.sha256(key).hexdigest()[:32]
+
+
+def cleanup_stale_uploads(max_age_hours: int = 48) -> None:
+    """Remove abandoned partial uploads older than max_age_hours."""
+    if not UPLOADS_DIR.is_dir():
+        return
+    cutoff = datetime.now().timestamp() - max_age_hours * 3600
+    for entry in UPLOADS_DIR.iterdir():
+        try:
+            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def copy_to_recycle(target: Path, recycle_dir: Path) -> Path:
@@ -413,30 +578,143 @@ def make_app(root: Path, secret_key: str, stored_password: str, shown_ip: str, d
             flash(str(exc))
         return redirect(url_for("index", path=request.form.get("path", "")))
 
-    @app.post("/upload")
+    @app.post("/upload/init")
     @login_required
-    def upload():
+    def upload_init():
         require_csrf()
         try:
             rel = clean_relpath(request.form.get("path", ""))
             folder = safe_path(root, rel)
             if not folder.is_dir():
                 return jsonify(ok=False, error="The destination folder no longer exists."), 404
-            incoming = request.files.getlist("files")
-            saved = []
-            for uploaded in incoming:
-                if not uploaded or not uploaded.filename:
-                    continue
-                name = safe_upload_name(uploaded.filename)
-                target = nonconflicting_path(folder, name)
-                uploaded.save(target)
-                saved.append(target.name)
-            if not saved:
-                return jsonify(ok=False, error="Choose at least one file."), 400
-            label = f"{len(saved)} file(s) uploaded successfully."
-            return jsonify(ok=True, message=label, files=saved)
+            name = safe_upload_name(request.form.get("filename", ""))
+            try:
+                size = int(request.form.get("size", "0"))
+            except (ValueError, TypeError):
+                return jsonify(ok=False, error="Invalid file size."), 400
+            if size < 0 or size > 1024 ** 4:  # 1 TB hard cap
+                return jsonify(ok=False, error="File size out of range."), 400
+            uid = upload_id_for(rel, name, size)
+            partial = UPLOADS_DIR / uid
+            partial.mkdir(parents=True, exist_ok=True)
+            meta_path = partial / "meta.json"
+            if not meta_path.exists():
+                meta_path.write_text(json.dumps({
+                    "path": rel, "name": name, "size": size,
+                    "chunk_size": CHUNK_SIZE,
+                    "created": datetime.now().isoformat(),
+                }), encoding="utf-8")
+            received = []
+            for p in partial.iterdir():
+                if p.name.startswith("chunk_") and p.is_file():
+                    try:
+                        received.append(int(p.name[6:]))
+                    except ValueError:
+                        pass
+            received.sort()
+            total_chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE if size > 0 else 0
+            return jsonify(
+                ok=True, upload_id=uid, received=received,
+                total_chunks=total_chunks, chunk_size=CHUNK_SIZE,
+            )
         except ValueError as exc:
             return jsonify(ok=False, error=str(exc)), 400
+
+    @app.post("/upload/chunk")
+    @login_required
+    def upload_chunk():
+        require_csrf()
+        uid = request.form.get("upload_id", "")
+        if len(uid) != 32 or any(c not in "0123456789abcdef" for c in uid):
+            return jsonify(ok=False, error="Invalid upload id."), 400
+        try:
+            index = int(request.form.get("index", "-1"))
+        except (ValueError, TypeError):
+            return jsonify(ok=False, error="Invalid chunk index."), 400
+        partial = UPLOADS_DIR / uid
+        meta_path = partial / "meta.json"
+        if not meta_path.is_file():
+            return jsonify(ok=False, error="Unknown upload session."), 404
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return jsonify(ok=False, error="Corrupt upload session."), 500
+        total_chunks = (meta["size"] + CHUNK_SIZE - 1) // CHUNK_SIZE if meta["size"] > 0 else 0
+        if not (0 <= index < total_chunks):
+            return jsonify(ok=False, error="Chunk index out of range."), 400
+        incoming = request.files.get("chunk")
+        if incoming is None:
+            return jsonify(ok=False, error="No chunk data received."), 400
+        # Write atomically: unique temp file then rename, so a crash mid-save
+        # never leaves a half-written chunk that passes the size check.
+        tmp_dest = partial / f"chunk_{index:08d}.tmp-{secrets.token_hex(4)}"
+        try:
+            incoming.save(tmp_dest)
+            expected = CHUNK_SIZE if index < total_chunks - 1 else (
+                meta["size"] - CHUNK_SIZE * (total_chunks - 1)
+            )
+            if tmp_dest.stat().st_size != expected:
+                tmp_dest.unlink(missing_ok=True)
+                return jsonify(ok=False, error="Chunk size mismatch; will retry."), 400
+            os.replace(tmp_dest, partial / f"chunk_{index:08d}")
+        except OSError as exc:
+            tmp_dest.unlink(missing_ok=True)
+            return jsonify(ok=False, error=f"Could not store chunk: {exc}"), 500
+        return jsonify(ok=True)
+
+    @app.post("/upload/complete")
+    @login_required
+    def upload_complete():
+        require_csrf()
+        uid = request.form.get("upload_id", "")
+        if len(uid) != 32 or any(c not in "0123456789abcdef" for c in uid):
+            return jsonify(ok=False, error="Invalid upload id."), 400
+        partial = UPLOADS_DIR / uid
+        meta_path = partial / "meta.json"
+        if not meta_path.is_file():
+            return jsonify(ok=False, error="Unknown upload session."), 404
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return jsonify(ok=False, error="Corrupt upload session."), 500
+        try:
+            rel = clean_relpath(meta.get("path", ""))
+            folder = safe_path(root, rel)
+            if not folder.is_dir():
+                return jsonify(ok=False, error="Destination folder no longer exists."), 404
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        total_chunks = (meta["size"] + CHUNK_SIZE - 1) // CHUNK_SIZE if meta["size"] > 0 else 0
+        missing = [i for i in range(total_chunks) if not (partial / f"chunk_{i:08d}").is_file()]
+        if missing:
+            return jsonify(
+                ok=False,
+                error=f"Upload incomplete: {len(missing)} chunk(s) missing.",
+            ), 400
+        name = safe_upload_name(meta.get("name", "uploaded-file"))
+        final_target = nonconflicting_path(folder, name)
+        tmp_target = folder / f".{name}.ndtmp-{secrets.token_hex(4)}"
+        try:
+            # Stream-stitch chunks and delete each as it's consumed, so peak
+            # disk usage stays at ~1x the file size instead of 2x.
+            with open(tmp_target, "wb") as out:
+                for i in range(total_chunks):
+                    chunk_path = partial / f"chunk_{i:08d}"
+                    with open(chunk_path, "rb") as src:
+                        shutil.copyfileobj(src, out, length=1024 * 1024)
+                    chunk_path.unlink()
+            if tmp_target.stat().st_size != meta["size"]:
+                raise ValueError("Assembled file size does not match expected size.")
+            os.replace(tmp_target, final_target)
+        except (OSError, ValueError) as exc:
+            tmp_target.unlink(missing_ok=True)
+            return jsonify(ok=False, error=f"Could not finalize upload: {exc}"), 500
+        shutil.rmtree(partial, ignore_errors=True)
+        return jsonify(
+            ok=True,
+            filename=final_target.name,
+            message=f"Uploaded {final_target.name}",
+        )
 
     @app.get("/download")
     @login_required
@@ -513,6 +791,12 @@ def main() -> None:
         deleted_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(f"Warning: could not create the recycle folder {deleted_dir}: {exc}")
+
+    try:
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Warning: could not create the uploads folder {UPLOADS_DIR}: {exc}")
+    cleanup_stale_uploads()
     app = make_app(root, secret, stored_password, ip, deleted_dir)
 
     print("\n" + "=" * 60)
